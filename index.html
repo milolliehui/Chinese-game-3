@@ -448,6 +448,23 @@ body {
   flex-direction: column;
   gap: 10px;
 }
+.story-opt-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+.story-opt-row .option-btn {
+  flex: 1;
+  min-width: 0;
+}
+.btn-speak-so {
+  flex-shrink: 0;
+  min-width: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1.05rem;
+}
 .story-options .option-btn {
   text-align: left;
   font-size: clamp(0.95rem, 2.4vw, 1.08rem);
@@ -815,7 +832,7 @@ body {
 <div class="modal-backdrop" id="settings-modal" role="dialog" aria-modal="true">
   <div class="modal">
     <div class="modal-header">
-      <div class="modal-title">⚙️ 雲端連線設定</div>
+      <div class="modal-title">⚙️ 雲端連線設定 <span style="font-size:0.75rem;color:var(--muted);font-weight:700;">v3.1</span></div>
       <button class="icon-btn" id="btn-close-settings" type="button">✕</button>
     </div>
     <div style="font-size:0.86rem;color:var(--muted);line-height:1.5;">
@@ -945,12 +962,14 @@ window.DEFAULT_BANKS = {"milo": {"childId": "milo", "childName": "Milo", "grade"
       return lang.indexOf('zh') === 0 && !isCantonese(v);
     });
     if (!mandarin.length) return null;
-    // Prefer Taiwan Mandarin (zh-TW) for Traditional Chinese, then Mainland Mandarin (zh-CN)
-    var tw = mandarin.find(function(v) { return /zh[-_]tw/i.test(v.lang); });
+    // Prefer localService voices on iOS/macOS Safari (network voices often fail silently)
+    var localMandarin = mandarin.filter(function(v) { return v.localService !== false; });
+    var pool = localMandarin.length ? localMandarin : mandarin;
+    var tw = pool.find(function(v) { return /zh[-_]tw/i.test(v.lang); });
     if (tw) return tw;
-    var cn = mandarin.find(function(v) { return /zh[-_]cn/i.test(v.lang); });
+    var cn = pool.find(function(v) { return /zh[-_]cn/i.test(v.lang); });
     if (cn) return cn;
-    return mandarin[0];
+    return pool[0];
   }
 
   function clearTtsHighlight() {
@@ -1060,18 +1079,26 @@ window.DEFAULT_BANKS = {"milo": {"childId": "milo", "childName": "Milo", "grade"
   }
 
   function speakChinese(text, containerEl, btnEl) {
-    if (!text || !window.speechSynthesis) {
+    if (!text) return;
+    if (!window.speechSynthesis || typeof window.SpeechSynthesisUtterance === 'undefined') {
       showToast('此瀏覽器暫不支援語音朗讀');
       return;
     }
     // Toggle stop if tapping the same active button
-    if (btnEl && ttsState.activeBtn === btnEl && window.speechSynthesis.speaking) {
+    if (btnEl && ttsState.activeBtn === btnEl) {
       stopSpeech();
       return;
     }
 
-    var wasActive = Boolean(window.speechSynthesis.speaking || window.speechSynthesis.pending);
-    stopSpeech();
+    // Stop any previous speech & highlights cleanly, then speak SYNCHRONOUSLY inside user gesture (critical for iOS Safari)
+    clearTtsHighlight();
+    ttsState.utterance = null;
+    window.__activeUtterance = null;
+    try {
+      if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+        window.speechSynthesis.cancel();
+      }
+    } catch (e) {}
 
     var clean = String(text).replace(/［\s*］/g, '什麼').trim();
     if (!clean) return;
@@ -1094,15 +1121,9 @@ window.DEFAULT_BANKS = {"milo": {"childId": "milo", "childName": "Milo", "grade"
       }
       ttsState.activeBtn = btnEl;
       btnEl.classList.add('speaking');
-      btnEl.textContent = '⏹ 停止朗讀';
+      btnEl.textContent = btnEl.getAttribute('data-orig-label').trim() === '🔊' ? '⏹' : '⏹ 停止朗讀';
     }
 
-    u.onstart = function() {
-      if (ttsState.utterance !== u) return;
-      if (containerEl && !ttsState.boundaryWorked) {
-        startFallbackHighlighter(containerEl, clean, rate);
-      }
-    };
     u.onboundary = function(ev) {
       if (ttsState.utterance !== u || !containerEl) return;
       if (typeof ev.charIndex === 'number') {
@@ -1129,28 +1150,16 @@ window.DEFAULT_BANKS = {"milo": {"childId": "milo", "childName": "Milo", "grade"
       }
     };
 
-    function fireSpeak() {
-      try {
-        if (window.speechSynthesis.paused) window.speechSynthesis.resume();
-        window.speechSynthesis.speak(u);
-        // Kickstart fallback highlight if browser doesn't fire onstart promptly
-        if (containerEl) {
-          setTimeout(function() {
-            if (ttsState.utterance === u && !ttsState.boundaryWorked && !ttsState.fallbackTimer) {
-              startFallbackHighlighter(containerEl, clean, rate);
-            }
-          }, 260);
-        }
-      } catch (e) {
-        clearTtsHighlight();
+    try {
+      if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+      window.speechSynthesis.speak(u);
+      // Start live highlight immediately (onboundary takes over automatically if supported)
+      if (containerEl) {
+        startFallbackHighlighter(containerEl, clean, rate);
       }
-    }
-
-    // iOS Safari drops speak() if called synchronously right after cancel()
-    if (wasActive) {
-      ttsState.speakDelayTimer = setTimeout(fireSpeak, 70);
-    } else {
-      fireSpeak();
+    } catch (e) {
+      clearTtsHighlight();
+      showToast('語音朗讀暫時無法啟動，請再點一次試試！');
     }
   }
 
@@ -1941,9 +1950,14 @@ window.DEFAULT_BANKS = {"milo": {"childId": "milo", "childName": "Milo", "grade"
           '</div>';
         })() +
         '<div class="story-options">' +
-          opts.map(function(o) {
+          opts.map(function(o, oi) {
             var cls = (answered && o === q.answer) ? 'option-btn correct' : 'option-btn';
-            return '<button class="' + cls + '" data-qkey="' + qKey + '" data-qi="' + qi + '" data-opt="' + escapeHtml(o) + '" type="button">' + escapeHtml(o) + '</button>';
+            var oTts = buildTtsTokenizedHtml(o || '', '', '');
+            var optBoxId = 'story-opt-box-' + qi + '-' + oi;
+            return '<div class="story-opt-row">' +
+              '<button class="' + cls + '" id="' + optBoxId + '" data-qkey="' + qKey + '" data-qi="' + qi + '" data-opt="' + escapeHtml(o) + '" type="button">' + oTts.html + '</button>' +
+              '<button class="icon-btn btn-speak-so" data-box="' + optBoxId + '" data-spoken="' + escapeHtml(oTts.spoken) + '" type="button" title="普通話朗讀選項">🔊</button>' +
+            '</div>';
           }).join('') +
         '</div>' +
         (answered && q.isIdiom && q.idiomMeaning ? '<div class="hint-box show">🏮 <strong>' + escapeHtml(q.idiom) + '</strong>：' + escapeHtml(q.idiomMeaning) + '</div>' : '') +
@@ -1983,6 +1997,14 @@ window.DEFAULT_BANKS = {"milo": {"childId": "milo", "childName": "Milo", "grade"
         var qi = sqBtn.getAttribute('data-qi');
         var sp = sqBtn.getAttribute('data-spoken') || '';
         speakChinese(sp, document.getElementById('story-q-box-' + qi), sqBtn);
+      });
+    });
+    stage.querySelectorAll('.btn-speak-so').forEach(function(soBtn) {
+      soBtn.addEventListener('click', function(ev) {
+        ev.stopPropagation();
+        var boxId = soBtn.getAttribute('data-box');
+        var sp = soBtn.getAttribute('data-spoken') || '';
+        speakChinese(sp, document.getElementById(boxId), soBtn);
       });
     });
     var prevP = document.getElementById('btn-story-prev');
